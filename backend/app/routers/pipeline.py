@@ -62,6 +62,7 @@ async def full_pipeline(
     project_id: uuid.UUID,
     body: PipelineRequest,
     user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> EventSourceResponse:
     """
     リサーチ→企画→台本パラメータまでの一気通貫パイプライン（SSE 配信）。
@@ -98,6 +99,7 @@ async def full_pipeline(
         return await pipeline_to_script(
             video_urls=body.video_urls,
             profile=profile,
+            db=db,
             project_id=str(project_id),
             anthropic_api_key=anthropic_key,
             youtube_api_key=youtube_key,
@@ -167,39 +169,92 @@ async def regenerate_proposals_endpoint(
     body: RegenerateProposalsRequest,
     user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """フィードバックを反映して企画を出し直す。フィードバックは自動的にナレッジに蓄積される。"""
-    # フィードバックを企画指摘ナレッジとして自動保存
-    from datetime import datetime, timezone
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    feedback_content = (
-        f"## 企画フィードバック ({timestamp})\n\n"
-        f"### 指摘内容\n{body.feedback}\n\n"
-    )
-    if body.current_proposals:
-        feedback_content += "### 対象企画\n"
-        for p in body.current_proposals:
-            feedback_content += f"- {p.get('title', '無題')}\n"
+) -> EventSourceResponse:
+    """
+    フィードバックを反映して企画を出し直す（SSE配信）。
+    フィードバックは自動的にナレッジに蓄積される。
 
+    ナレッジ検索・動画再取得・Claude生成を含み時間がかかるため、
+    /full と同様に SSE で ping を流しつつ結果を返す
+    （Render/Cloudflare のアイドルタイムアウトで接続が切れるのを防ぐ）。
+    """
+    from app.core.api_keys import fetch_project_keys, get_anthropic_key, get_youtube_key
     try:
-        await ingest_document(
-            project_id=project_id,
-            filename=f"proposal_feedback_{timestamp.replace(' ', '_').replace(':', '')}.md",
-            content=feedback_content,
-            source_type="proposal_feedback",
+        project_keys = fetch_project_keys(project_id)
+    except Exception:
+        project_keys = {}
+    anthropic_key = get_anthropic_key(project_keys)
+    youtube_key = get_youtube_key(project_keys)
+
+    async def _run() -> dict[str, Any]:
+        # フィードバックを企画指摘ナレッジとして自動保存
+        from datetime import datetime, timezone
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        feedback_content = (
+            f"## 企画フィードバック ({timestamp})\n\n"
+            f"### 指摘内容\n{body.feedback}\n\n"
+        )
+        if body.current_proposals:
+            feedback_content += "### 対象企画\n"
+            for p in body.current_proposals:
+                feedback_content += f"- {p.get('title', '無題')}\n"
+
+        try:
+            await ingest_document(
+                project_id=project_id,
+                filename=f"proposal_feedback_{timestamp.replace(' ', '_').replace(':', '')}.md",
+                content=feedback_content,
+                source_type="proposal_feedback",
+                db=db,
+            )
+        except Exception:
+            pass  # ナレッジ保存失敗は企画再生成をブロックしない
+
+        result = await regenerate_proposals(
+            video_urls=body.video_urls,
+            feedback=body.feedback,
+            current_proposals=body.current_proposals,
+            project_id=str(project_id),
+            anthropic_api_key=anthropic_key,
+            youtube_api_key=youtube_key,
             db=db,
         )
-    except Exception:
-        pass  # ナレッジ保存失敗は企画再生成をブロックしない
+        result["feedback_saved"] = True
+        return result
 
-    from app.core.api_keys import fetch_project_keys, get_anthropic_key
-    project_keys = fetch_project_keys(project_id)
-    result = await regenerate_proposals(
-        video_urls=body.video_urls,
-        feedback=body.feedback,
-        current_proposals=body.current_proposals,
-        project_id=str(project_id),
-        anthropic_api_key=get_anthropic_key(project_keys),
-    )
-    result["feedback_saved"] = True
-    return result
+    async def event_generator():
+        yield {"event": "start", "data": json.dumps({"pct": 5}, ensure_ascii=False)}
+
+        task = asyncio.create_task(_run())
+        _progress_steps = [20, 40, 60, 75, 88, 95]
+        _step_idx = 0
+        while not task.done():
+            done_set, _pending = await asyncio.wait({task}, timeout=8.0)
+            if not done_set:
+                pct = _progress_steps[min(_step_idx, len(_progress_steps) - 1)]
+                _step_idx += 1
+                yield {
+                    "event": "progress",
+                    "data": json.dumps({"pct": pct}, ensure_ascii=False),
+                }
+
+        exc = task.exception()
+        if exc is not None:
+            yield {
+                "event": "error",
+                "data": json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False),
+            }
+            return
+
+        try:
+            payload = json.dumps(task.result(), ensure_ascii=False, default=str)
+        except Exception as e:
+            yield {
+                "event": "error",
+                "data": json.dumps({"error": f"結果のシリアライズに失敗: {e}"}, ensure_ascii=False),
+            }
+            return
+
+        yield {"event": "done", "data": payload}
+
+    return EventSourceResponse(event_generator(), ping=15)

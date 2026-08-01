@@ -125,9 +125,10 @@ export default function PipelinePage() {
   const handleRetryWithFeedback = async () => {
     if (!retryFeedback.trim()) return;
     setRetryLoading(true);
+    setError(null);
     try {
       const pid = await getProjectId();
-      const data = await apiClient.post<any>(
+      const response = await apiClient.postStream(
         `/api/v1/pipeline/${pid}/regenerate-proposals`,
         {
           video_urls: validUrls,
@@ -135,6 +136,22 @@ export default function PipelinePage() {
           current_proposals: result?.analysis?.proposals || [],
         }
       );
+
+      let data: any = null;
+      let sseError: string | null = null;
+      for await (const { event, data: raw } of apiClient.parseSSE(response)) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (event === "done") data = parsed;
+          else if (event === "error") sseError = parsed.error || "企画の再生成に失敗しました";
+        } catch {
+          // ignore parse errors on progress/start
+        }
+      }
+      if (sseError) throw new Error(sseError);
+      if (!data) throw new Error("企画の再生成結果が返りませんでした");
+      if (data.error) throw new Error(data.error);
+
       if (data.proposals) {
         const updated = { ...result };
         updated.analysis = { ...updated.analysis, proposals: data.proposals };
@@ -147,7 +164,7 @@ export default function PipelinePage() {
         }
       }
     } catch (err) {
-      alert("企画の再生成に失敗しました");
+      setError(err instanceof Error ? err.message : "企画の再生成に失敗しました");
     } finally {
       setRetryLoading(false);
     }

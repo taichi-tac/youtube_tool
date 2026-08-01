@@ -17,7 +17,12 @@ from app.services.rag_service import get_rag_context
 logger = logging.getLogger(__name__)
 
 
-async def analyze_video_structure(video_urls: list[str], anthropic_api_key: Optional[str] = None, youtube_api_key: Optional[str] = None) -> dict[str, Any]:
+async def analyze_video_structure(
+    video_urls: list[str],
+    anthropic_api_key: Optional[str] = None,
+    youtube_api_key: Optional[str] = None,
+    rag_context: Optional[str] = None,
+) -> dict[str, Any]:
     """
     複数の伸びてる動画のURLから共通構造を分析する。
 
@@ -54,10 +59,20 @@ async def analyze_video_structure(video_urls: list[str], anthropic_api_key: Opti
             f"説明文: {(d.get('description', '') or '')[:500]}"
         )
 
+    knowledge_section = ""
+    if rag_context:
+        knowledge_section = f"""
+## あなた独自のナレッジ・メソッド（必ず企画に反映すること）
+{rag_context}
+
+上記はこのチャンネル運営者が蓄積した独自のメソッド・キャラクター設定・実体験です。
+一般論ではなく、このナレッジに書かれている独自の言葉・考え方・キャラクター性を企画のコンセプトやペルソナに積極的に取り込んでください。
+"""
+
     prompt = f"""以下の{len(details)}本のYouTube動画を分析してください。
 
 {chr(10).join(f'--- 動画{i+1} ---{chr(10)}{s}' for i, s in enumerate(video_summaries))}
-
+{knowledge_section}
 ## 分析してほしいこと
 1. **共通構造**: これらの動画に共通する構成パターン（冒頭、展開、結末）
 2. **成功要因**: なぜこれらの動画が伸びているか（3つ以上）
@@ -128,16 +143,27 @@ async def pipeline_to_script(
     """
     伸びてる動画URL → 構造分析 → 企画提案 → 台本ドラフト生成の一気通貫パイプライン。
     """
-    # Step 1: 動画構造分析
-    analysis = await analyze_video_structure(video_urls, anthropic_api_key=anthropic_api_key, youtube_api_key=youtube_api_key)
+    # Step 1: ナレッジ（独自メソッド）取得。動画分析より先に取得し、企画生成プロンプトに反映する。
+    # db は Supabase SDK モードでは常に None だが、get_rag_context は内部で
+    # use_supabase_sdk() を見て分岐するため db=None でも動作する（旧: `if db and project_id` で常に False になり
+    # 本番ではナレッジが一切反映されないバグがあった）。
+    rag_context = None
+    if project_id:
+        try:
+            query = f"{profile.get('genre', '')} {profile.get('name', '')} {profile.get('target_audience', '')} {profile.get('strengths', '')}".strip()
+            rag_context = await get_rag_context(project_id=project_id, query=query or "チャンネルのメソッドと強み", db=db)
+        except Exception as e:
+            logger.warning(f"ナレッジ取得に失敗（続行）: {e}")
+
+    # Step 2: 動画構造分析（ナレッジを反映した企画提案を含む）
+    analysis = await analyze_video_structure(
+        video_urls,
+        anthropic_api_key=anthropic_api_key,
+        youtube_api_key=youtube_api_key,
+        rag_context=rag_context,
+    )
     if "error" in analysis:
         return analysis
-
-    # Step 2: RAGコンテキスト取得
-    rag_context = None
-    if db and project_id:
-        query = f"{profile.get('genre', '')} {analysis.get('market_gaps', [''])[0]}"
-        rag_context = await get_rag_context(db=db, project_id=project_id, query=query)
 
     # Step 3: 最適な企画を選定して台本の方向性を決定
     proposals = analysis.get("proposals", [])
@@ -232,11 +258,14 @@ async def regenerate_proposals(
     current_proposals: list[dict[str, Any]] | None = None,
     project_id: str | None = None,
     anthropic_api_key: Optional[str] = None,
+    youtube_api_key: Optional[str] = None,
+    db: Any = None,
 ) -> dict[str, Any]:
     """フィードバックを反映して企画を出し直す。"""
     client = anthropic.AsyncAnthropic(api_key=anthropic_api_key or settings.ANTHROPIC_API_KEY)
 
-    # 動画情報を再取得
+    # 動画情報を再取得。YouTube API が失敗しても前回企画のテキストで代替して続行する
+    # （旧実装は例外未処理でここが落ちると企画再生成全体が500エラーになっていた）
     video_ids = []
     for url in video_urls:
         match = re.search(r'(?:v=|youtu\.be/)([a-zA-Z0-9_-]{11})', url)
@@ -246,9 +275,12 @@ async def regenerate_proposals(
     video_text = ""
     if video_ids:
         from app.services.youtube_service import get_video_details
-        details = await get_video_details(video_ids)
-        for d in details:
-            video_text += f"- {d.get('title', '')}（再生数: {d.get('view_count', 0):,}）\n"
+        try:
+            details = await get_video_details(video_ids, api_key=youtube_api_key)
+            for d in details:
+                video_text += f"- {d.get('title', '')}（再生数: {d.get('view_count', 0):,}）\n"
+        except Exception as e:
+            logger.warning(f"動画情報の再取得に失敗（前回企画の情報で続行）: {e}")
 
     # 現在の企画をテキスト化
     current_text = ""
@@ -274,17 +306,36 @@ async def regenerate_proposals(
 {past_feedback}
 """
 
+    # ナレッジ（独自メソッド）取得：フィードバック文自体を検索クエリにする。
+    # フィードバックには「惹き寄せの法則」等の固有名詞が含まれることが多く、そのまま埋め込み検索のクエリとして機能する。
+    rag_context = None
+    if project_id:
+        try:
+            rag_context = await get_rag_context(project_id=project_id, query=feedback, db=db)
+        except Exception as e:
+            logger.warning(f"ナレッジ取得に失敗（続行）: {e}")
+
+    knowledge_section = ""
+    if rag_context:
+        knowledge_section = f"""
+## あなた独自のナレッジ・メソッド（必ず企画に反映すること）
+{rag_context}
+
+上記はこのチャンネル運営者が蓄積した独自のメソッド・キャラクター設定・実体験です。
+一般論ではなく、このナレッジに書かれている独自の言葉・考え方・キャラクター性を企画のコンセプトやペルソナに積極的に取り込んでください。
+"""
+
     prompt = f"""以下のYouTube動画分析に基づいて、企画を出し直してください。
 
 ## 分析した動画
-{video_text}
+{video_text or "（前回分析時の企画情報を参照）"}
 
 ## 前回の企画（改善が必要）
 {current_text}
 
 ## ユーザーからのフィードバック（最重要：これを必ず反映すること）
 {feedback}
-{past_section}
+{knowledge_section}{past_section}
 ## 要件
 - 今回のフィードバックと過去のフィードバック履歴の指摘を全て反映した新しい企画を5つ生成する
 - 各企画の「target」は具体的な一人のペルソナ（年齢・職業・状況・悩み）で描写する
