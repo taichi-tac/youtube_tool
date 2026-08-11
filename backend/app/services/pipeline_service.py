@@ -197,7 +197,6 @@ async def regenerate_persona(
     anthropic_api_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """企画のペルソナと心の声を再生成する。"""
-    client = anthropic.AsyncAnthropic(api_key=anthropic_api_key or settings.ANTHROPIC_API_KEY)
 
     prompt = f"""以下のYouTube企画に対して、新しいペルソナ（ターゲット人物像）と心の声を生成してください。
 
@@ -221,8 +220,9 @@ JSON形式で返してください:
 }}
 JSONのみ返してください。"""
 
-    try:
-        response = await client.messages.create(
+    async def _call_claude(api_key: Optional[str]) -> dict:
+        c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
+        response = await c.messages.create(
             model="claude-sonnet-4-5",
             max_tokens=1024,
             messages=[{"role": "user", "content": prompt}],
@@ -233,7 +233,17 @@ JSONのみ返してください。"""
         elif "```" in text:
             text = text.split("```")[1].split("```")[0]
         return json.loads(text.strip())
+
+    try:
+        return await _call_claude(anthropic_api_key)
     except Exception as e:
+        if anthropic_api_key and anthropic_api_key != settings.ANTHROPIC_API_KEY:
+            logger.warning(f"ユーザーAnthropicキーで失敗、システムキーで再試行: {e}")
+            try:
+                return await _call_claude(None)
+            except Exception as e2:
+                logger.error(f"ペルソナ再生成エラー: {e2}")
+                return {"error": str(e2)}
         logger.error(f"ペルソナ再生成エラー: {e}")
         return {"error": str(e)}
 
@@ -267,7 +277,6 @@ async def regenerate_proposals(
     db: Any = None,
 ) -> dict[str, Any]:
     """フィードバックを反映して企画を出し直す。"""
-    client = anthropic.AsyncAnthropic(api_key=anthropic_api_key or settings.ANTHROPIC_API_KEY)
 
     # 動画情報を再取得。YouTube API が失敗しても前回企画のテキストで代替して続行する
     # （旧実装は例外未処理でここが落ちると企画再生成全体が500エラーになっていた）
@@ -355,8 +364,9 @@ JSON形式で返してください:
 }}
 JSONのみ返してください。"""
 
-    try:
-        response = await client.messages.create(
+    async def _call_claude(api_key: Optional[str]) -> dict:
+        c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
+        response = await c.messages.create(
             model="claude-sonnet-4-5",
             max_tokens=8192,
             messages=[{"role": "user", "content": prompt}],
@@ -372,6 +382,17 @@ JSONのみ返してください。"""
             if response.stop_reason == "max_tokens":
                 raise ValueError("AIの応答が長すぎて途中で切れました。もう一度お試しください。") from e
             raise
+
+    try:
+        return await _call_claude(anthropic_api_key)
     except Exception as e:
+        # ユーザーキーで失敗した場合はシステムキーにフォールバック
+        if anthropic_api_key and anthropic_api_key != settings.ANTHROPIC_API_KEY:
+            logger.warning(f"ユーザーAnthropicキーで失敗、システムキーで再試行: {e}")
+            try:
+                return await _call_claude(None)
+            except Exception as e2:
+                logger.error(f"企画再生成エラー: {e2}")
+                return {"error": str(e2)}
         logger.error(f"企画再生成エラー: {e}")
         return {"error": str(e)}
