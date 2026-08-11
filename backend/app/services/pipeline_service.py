@@ -100,7 +100,7 @@ JSON形式で返してください:
         c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
         response = await c.messages.create(
             model="claude-sonnet-4-5",
-            max_tokens=4096,
+            max_tokens=8192,
             messages=[{"role": "user", "content": prompt}],
         )
         text = response.content[0].text
@@ -108,7 +108,12 @@ JSON形式で返してください:
             text = text.split("```json")[1].split("```")[0]
         elif "```" in text:
             text = text.split("```")[1].split("```")[0]
-        return json.loads(text.strip())
+        try:
+            return json.loads(text.strip())
+        except json.JSONDecodeError as e:
+            if response.stop_reason == "max_tokens":
+                raise ValueError("AIの応答が長すぎて途中で切れました。動画数を減らすか、もう一度お試しください。") from e
+            raise
 
     try:
         result = await _call_claude(anthropic_api_key)
@@ -353,7 +358,7 @@ JSONのみ返してください。"""
     try:
         response = await client.messages.create(
             model="claude-sonnet-4-5",
-            max_tokens=4096,
+            max_tokens=8192,
             messages=[{"role": "user", "content": prompt}],
         )
         text = response.content[0].text
@@ -361,7 +366,12 @@ JSONのみ返してください。"""
             text = text.split("```json")[1].split("```")[0]
         elif "```" in text:
             text = text.split("```")[1].split("```")[0]
-        return json.loads(text.strip())
+        try:
+            return json.loads(text.strip())
+        except json.JSONDecodeError as e:
+            if response.stop_reason == "max_tokens":
+                raise ValueError("AIの応答が長すぎて途中で切れました。もう一度お試しください。") from e
+            raise
     except Exception as e:
         logger.error(f"企画再生成エラー: {e}")
         return {"error": str(e)}
