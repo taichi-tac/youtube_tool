@@ -186,11 +186,16 @@ async def generate_script_sse(
             # 進捗ステップ: 10秒ごとに段階的に上げる (5→20→40→60→75→85→92→95...)
             _progress_steps = [20, 40, 60, 75, 85, 92, 95]
             _step_idx = 0
+            # wait_for + shield はタスクが例外で終了すると即座にその例外を
+            # 再送出してしまい、下のtask.exception()チェック/errorイベント送出まで
+            # 届かずにストリームが無言で終了する（クライアント側はdone/errorどちらも
+            # 受け取れず「完了扱い」にフォールバックし、空の台本ページに遷移してしまう
+            # バグの原因だった）。asyncio.wait は例外を再送出しないため、
+            # 必ず下のexception/resultチェックまで到達させられる。
             try:
                 while not task.done():
-                    try:
-                        await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
-                    except asyncio.TimeoutError:
+                    done_set, _pending = await asyncio.wait({task}, timeout=10.0)
+                    if not done_set:
                         pct = _progress_steps[min(_step_idx, len(_progress_steps) - 1)]
                         _step_idx += 1
                         yield {

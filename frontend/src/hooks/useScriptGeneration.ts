@@ -47,8 +47,6 @@ export function useScriptGeneration() {
         { signal: controller.signal },
       );
 
-      let chunkCount = 0;
-      let receivedScriptId: string | null = null;
       let receivedDone = false;
       let receivedError = false;
 
@@ -60,7 +58,6 @@ export function useScriptGeneration() {
 
           switch (event) {
             case "start":
-              receivedScriptId = parsed.script_id;
               setScriptId(parsed.script_id);
               setProgress(5);
               break;
@@ -70,14 +67,12 @@ export function useScriptGeneration() {
               break;
 
             case "chunk":
-              chunkCount++;
               totalCharsRef.current += (parsed.text || "").length;
               setStreamedText((prev) => prev + parsed.text);
               setCharCount(totalCharsRef.current);
               break;
 
             case "done":
-              receivedScriptId = parsed.script_id;
               receivedDone = true;
               setScriptId(parsed.script_id);
               setProgress(100);
@@ -96,14 +91,13 @@ export function useScriptGeneration() {
         }
       }
 
-      // ストリーム終了後、doneイベントが来なかった場合も完了扱い（エラー時は遷移しない）
+      // ストリーム終了後、done/errorイベントが来ないまま接続が切れた場合は
+      // 台本の内容が保存されていない可能性が高い（生成中に接続切断等）。
+      // 完了扱いにして空の台本ページへ遷移すると「0文字」に見えるだけなので、
+      // エラーとして扱いユーザーに再試行を促す。
       if (!controller.signal.aborted && !receivedDone && !receivedError) {
-        setProgress(100);
-        setDone(true);
+        setError("台本生成中に接続が切れました。もう一度お試しください。");
         setGenerating(false);
-        if (receivedScriptId) {
-          setScriptId(receivedScriptId);
-        }
       }
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
