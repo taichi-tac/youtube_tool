@@ -63,6 +63,45 @@ async def _call_claude_json(
         raise
 
 
+def _proposal_instructions(count: int, extra_note: str = "") -> str:
+    return f"""## 企画提案の作成方法
+これらの動画が伸びている要因と、まだ満たされていない視聴者ニーズを踏まえた新しい企画案を{count}つ考えてください。各企画にタイトル案と概要を付ける。
+{extra_note}
+【重要】各企画の「target」は抽象的な層（「初心者〜中級者」等）ではなく、
+具体的な一人のペルソナとして描写してください。
+例: 「インスタを始めて3ヶ月、毎日投稿しているのにフォロワー500人で伸び悩んでいる28歳の副業OL。本業は事務職で、夜と休日にカフェ巡り投稿をしている」
+
+また「inner_voice」にはそのペルソナの心の声（本音・不安・葛藤）を入れてください。
+例: 「毎日頑張って投稿してるのに全然伸びない…才能ないのかな。周りはどんどんフォロワー増えてるのに、私だけ取り残されてる気がする」
+
+JSON形式で返してください:
+{{
+  "proposals": [
+    {{"title": "タイトル案", "concept": "コンセプト", "target": "具体的な一人のペルソナ（年齢・職業・状況・悩みを含む）", "inner_voice": "そのペルソナの心の声（本音・不安・葛藤）", "uniqueness": "差別化ポイント"}}
+  ]
+}}"""
+
+
+async def _generate_proposals_split(
+    context: str,
+    anthropic_api_key: Optional[str],
+    error_label: str,
+) -> list[dict]:
+    """
+    企画提案5件を3件+2件の2グループに分けて並行生成する。
+
+    5件まとめて1回のAI呼び出しで生成すると出力トークン数が多くなり待ち時間が
+    長くなるため、2つの短いリクエストを並行実行して体感速度を縮める。
+    """
+    prompt_a = f"{context}\n\n{_proposal_instructions(3)}"
+    prompt_b = f"{context}\n\n{_proposal_instructions(2, '定番の切り口ではなく、意外性のある切り口やニッチな角度から企画を考えてください。')}"
+    result_a, result_b = await asyncio.gather(
+        _call_claude_json(prompt_a, 5120, anthropic_api_key, f"{error_label}A"),
+        _call_claude_json(prompt_b, 3584, anthropic_api_key, f"{error_label}B"),
+    )
+    return result_a.get("proposals", []) + result_b.get("proposals", [])
+
+
 async def analyze_video_structure(
     video_urls: list[str],
     anthropic_api_key: Optional[str] = None,
@@ -129,37 +168,21 @@ JSON形式で返してください:
   "market_gaps": ["穴1", "穴2", "穴3"]
 }}"""
 
-    proposals_prompt = f"""以下の{len(details)}本のYouTube動画を分析し、新しい企画を提案してください。
+    proposals_context = f"""以下の{len(details)}本のYouTube動画を分析し、新しい企画を提案してください。
 
 {video_block}
-{knowledge_section}
-## 企画提案の作成方法
-これらの動画が伸びている要因と、まだ満たされていない視聴者ニーズを踏まえた新しい企画案を5つ考えてください。各企画にタイトル案と概要を付ける。
-
-【重要】各企画の「target」は抽象的な層（「初心者〜中級者」等）ではなく、
-具体的な一人のペルソナとして描写してください。
-例: 「インスタを始めて3ヶ月、毎日投稿しているのにフォロワー500人で伸び悩んでいる28歳の副業OL。本業は事務職で、夜と休日にカフェ巡り投稿をしている」
-
-また「inner_voice」にはそのペルソナの心の声（本音・不安・葛藤）を入れてください。
-例: 「毎日頑張って投稿してるのに全然伸びない…才能ないのかな。周りはどんどんフォロワー増えてるのに、私だけ取り残されてる気がする」
-
-JSON形式で返してください:
-{{
-  "proposals": [
-    {{"title": "タイトル案", "concept": "コンセプト", "target": "具体的な一人のペルソナ（年齢・職業・状況・悩みを含む）", "inner_voice": "そのペルソナの心の声（本音・不安・葛藤）", "uniqueness": "差別化ポイント"}}
-  ]
-}}"""
+{knowledge_section}"""
 
     try:
-        structure_result, proposals_result = await asyncio.gather(
+        structure_result, proposals = await asyncio.gather(
             _call_claude_json(structure_prompt, 2048, anthropic_api_key, "構造分析"),
-            _call_claude_json(proposals_prompt, 8192, anthropic_api_key, "企画提案"),
+            _generate_proposals_split(proposals_context, anthropic_api_key, "企画提案"),
         )
     except Exception as e:
         logger.error(f"動画構造分析エラー: {e}")
         return {"error": str(e)}
 
-    result = {**structure_result, "proposals": proposals_result.get("proposals", [])}
+    result = {**structure_result, "proposals": proposals}
     result["analyzed_videos"] = [
         {"id": d.get("youtube_video_id"), "title": d.get("title"), "view_count": d.get("view_count")}
         for d in details
@@ -325,23 +348,43 @@ async def regenerate_proposals(
 ) -> dict[str, Any]:
     """フィードバックを反映して企画を出し直す。"""
 
-    # 動画情報を再取得。YouTube API が失敗しても前回企画のテキストで代替して続行する
+    # 動画情報の再取得・過去フィードバック・ナレッジ検索は互いに依存しないため並行実行する。
+    # YouTube API が失敗しても前回企画のテキストで代替して続行する
     # （旧実装は例外未処理でここが落ちると企画再生成全体が500エラーになっていた）
-    video_ids = []
-    for url in video_urls:
-        match = re.search(r'(?:v=|youtu\.be/)([a-zA-Z0-9_-]{11})', url)
-        if match:
-            video_ids.append(match.group(1))
+    video_ids = _extract_video_ids(video_urls)
 
-    video_text = ""
-    if video_ids:
+    async def _fetch_video_text() -> str:
+        if not video_ids:
+            return ""
         from app.services.youtube_service import get_video_details
         try:
             details = await get_video_details(video_ids, api_key=youtube_api_key)
-            for d in details:
-                video_text += f"- {d.get('title', '')}（再生数: {d.get('view_count', 0):,}）\n"
+            return "".join(
+                f"- {d.get('title', '')}（再生数: {d.get('view_count', 0):,}）\n" for d in details
+            )
         except Exception as e:
             logger.warning(f"動画情報の再取得に失敗（前回企画の情報で続行）: {e}")
+            return ""
+
+    async def _fetch_past_feedback() -> str:
+        if not project_id:
+            return ""
+        return await _get_past_feedback(project_id)
+
+    # ナレッジ（独自メソッド）取得：フィードバック文自体を検索クエリにする。
+    # フィードバックには「惹き寄せの法則」等の固有名詞が含まれることが多く、そのまま埋め込み検索のクエリとして機能する。
+    async def _fetch_rag() -> Optional[str]:
+        if not project_id:
+            return None
+        try:
+            return await get_rag_context(project_id=project_id, query=feedback, db=db)
+        except Exception as e:
+            logger.warning(f"ナレッジ取得に失敗（続行）: {e}")
+            return None
+
+    video_text, past_feedback, rag_context = await asyncio.gather(
+        _fetch_video_text(), _fetch_past_feedback(), _fetch_rag()
+    )
 
     # 現在の企画をテキスト化
     current_text = ""
@@ -355,26 +398,12 @@ async def regenerate_proposals(
                 f"  差別化: {p.get('uniqueness', '')}\n"
             )
 
-    # 過去のフィードバックナレッジを取得
-    past_feedback = ""
-    if project_id:
-        past_feedback = await _get_past_feedback(project_id)
-
     past_section = ""
     if past_feedback:
         past_section = f"""
 ## 過去のフィードバック履歴（学習済み：同じミスを繰り返さないこと）
 {past_feedback}
 """
-
-    # ナレッジ（独自メソッド）取得：フィードバック文自体を検索クエリにする。
-    # フィードバックには「惹き寄せの法則」等の固有名詞が含まれることが多く、そのまま埋め込み検索のクエリとして機能する。
-    rag_context = None
-    if project_id:
-        try:
-            rag_context = await get_rag_context(project_id=project_id, query=feedback, db=db)
-        except Exception as e:
-            logger.warning(f"ナレッジ取得に失敗（続行）: {e}")
 
     knowledge_section = ""
     if rag_context:
@@ -386,7 +415,7 @@ async def regenerate_proposals(
 一般論ではなく、このナレッジに書かれている独自の言葉・考え方・キャラクター性を企画のコンセプトやペルソナに積極的に取り込んでください。
 """
 
-    prompt = f"""以下のYouTube動画分析に基づいて、企画を出し直してください。
+    proposals_context = f"""以下のYouTube動画分析に基づいて、企画を出し直してください。
 
 ## 分析した動画
 {video_text or "（前回分析時の企画情報を参照）"}
@@ -398,48 +427,13 @@ async def regenerate_proposals(
 {feedback}
 {knowledge_section}{past_section}
 ## 要件
-- 今回のフィードバックと過去のフィードバック履歴の指摘を全て反映した新しい企画を5つ生成する
-- 各企画の「target」は具体的な一人のペルソナ（年齢・職業・状況・悩み）で描写する
-- 「inner_voice」にはそのペルソナの心の声（本音・不安・葛藤）を入れる
-- 前回と同じ企画を出さない
-
-JSON形式で返してください:
-{{
-  "proposals": [
-    {{"title": "タイトル案", "concept": "コンセプト", "target": "具体的な一人のペルソナ", "inner_voice": "心の声", "uniqueness": "差別化ポイント"}}
-  ]
-}}
-JSONのみ返してください。"""
-
-    async def _call_claude(api_key: Optional[str]) -> dict:
-        c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
-        response = await c.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=8192,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = response.content[0].text
-        if "```json" in text:
-            text = text.split("```json")[1].split("```")[0]
-        elif "```" in text:
-            text = text.split("```")[1].split("```")[0]
-        try:
-            return json.loads(text.strip())
-        except json.JSONDecodeError as e:
-            if response.stop_reason == "max_tokens":
-                raise ValueError("AIの応答が長すぎて途中で切れました。もう一度お試しください。") from e
-            raise
+- 今回のフィードバックと過去のフィードバック履歴の指摘を全て反映する
+- 前回と同じ企画を出さない"""
 
     try:
-        return await _call_claude(anthropic_api_key)
+        proposals = await _generate_proposals_split(proposals_context, anthropic_api_key, "企画再生成")
     except Exception as e:
-        # ユーザーキーで失敗した場合はシステムキーにフォールバック
-        if anthropic_api_key and anthropic_api_key != settings.ANTHROPIC_API_KEY:
-            logger.warning(f"ユーザーAnthropicキーで失敗、システムキーで再試行: {e}")
-            try:
-                return await _call_claude(None)
-            except Exception as e2:
-                logger.error(f"企画再生成エラー: {e2}")
-                return {"error": str(e2)}
         logger.error(f"企画再生成エラー: {e}")
         return {"error": str(e)}
+
+    return {"proposals": proposals}
