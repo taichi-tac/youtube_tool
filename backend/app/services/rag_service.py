@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from langchain_text_splitters import MarkdownTextSplitter
 from langchain_openai import OpenAIEmbeddings
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -79,6 +79,11 @@ async def ingest_document(
 
     if use_supabase_sdk():
         sb = get_supabase()
+        # knowledge_chunks は (source_file, chunk_index) にUNIQUE制約があるため、
+        # 同名ファイルの再アップロード（更新／前回失敗後の再試行）はそのままだと
+        # 重複キーエラーになる。既存チャンクを削除してから入れ直すことで
+        # 「再アップロード＝上書き」として扱う。
+        sb.table("knowledge_chunks").delete().eq("project_id", str(project_id)).eq("source_file", filename).execute()
         rows = [
             {
                 "project_id": str(project_id),
@@ -101,6 +106,11 @@ async def ingest_document(
 
     # SQLAlchemy path
     assert db is not None, "db session is required when not using Supabase SDK"
+    await db.execute(
+        delete(KnowledgeChunk).where(
+            KnowledgeChunk.project_id == project_id, KnowledgeChunk.source_file == filename
+        )
+    )
     for i, (chunk_text, vector) in enumerate(zip(chunks, vectors)):
         chunk = KnowledgeChunk(
             project_id=project_id,
