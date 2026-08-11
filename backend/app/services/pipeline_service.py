@@ -4,7 +4,6 @@
 """
 
 import asyncio
-import json
 import logging
 import re
 from typing import Any, Optional
@@ -16,6 +15,57 @@ from app.core.config import settings
 from app.services.rag_service import get_rag_context
 
 logger = logging.getLogger(__name__)
+
+# JSON文字列をテキストとして書かせてパースすると、Claudeがエスケープ漏れや
+# 余計なカンマなどで壊れたJSONを返すことがある（"Unterminated string" /
+# "Expecting ',' delimiter" 等）。Anthropicのtool-use（forced tool_choice）で
+# 構造化出力を強制すると、API側でスキーマ通りの引数が保証されるためこの種の
+# パース失敗が起きない。
+
+_PROPOSAL_ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string", "description": "タイトル案"},
+        "concept": {"type": "string", "description": "コンセプト"},
+        "target": {"type": "string", "description": "具体的な一人のペルソナ（年齢・職業・状況・悩みを含む）"},
+        "inner_voice": {"type": "string", "description": "そのペルソナの心の声（本音・不安・葛藤）"},
+        "uniqueness": {"type": "string", "description": "差別化ポイント"},
+    },
+    "required": ["title", "concept", "target", "inner_voice", "uniqueness"],
+}
+
+_STRUCTURE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "common_structure": {
+            "type": "object",
+            "properties": {
+                "intro": {"type": "string"},
+                "development": {"type": "string"},
+                "conclusion": {"type": "string"},
+            },
+            "required": ["intro", "development", "conclusion"],
+        },
+        "success_factors": {"type": "array", "items": {"type": "string"}},
+        "market_gaps": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["common_structure", "success_factors", "market_gaps"],
+}
+
+_PROPOSALS_SCHEMA = {
+    "type": "object",
+    "properties": {"proposals": {"type": "array", "items": _PROPOSAL_ITEM_SCHEMA}},
+    "required": ["proposals"],
+}
+
+_PERSONA_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "target": {"type": "string", "description": "具体的な一人のペルソナ"},
+        "inner_voice": {"type": "string", "description": "そのペルソナの心の声"},
+    },
+    "required": ["target", "inner_voice"],
+}
 
 
 def _extract_video_ids(video_urls: list[str]) -> list[str]:
@@ -32,27 +82,29 @@ async def _call_claude_json(
     max_tokens: int,
     anthropic_api_key: Optional[str],
     error_label: str,
+    schema: dict,
 ) -> dict:
-    """Claudeを呼び出しJSONとしてパースする。ユーザーキー失敗時はシステムキーにフォールバックする。"""
+    """
+    Claudeをtool-use強制呼び出しで実行し、schema通りのdictを返す。
+    ユーザーキー失敗時はシステムキーにフォールバックする。
+    """
+    tool_name = "return_result"
 
     async def _call(api_key: Optional[str]) -> dict:
         c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
         response = await c.messages.create(
             model="claude-sonnet-4-5",
             max_tokens=max_tokens,
+            tools=[{"name": tool_name, "description": "分析結果を構造化して返す", "input_schema": schema}],
+            tool_choice={"type": "tool", "name": tool_name},
             messages=[{"role": "user", "content": prompt}],
         )
-        text = response.content[0].text
-        if "```json" in text:
-            text = text.split("```json")[1].split("```")[0]
-        elif "```" in text:
-            text = text.split("```")[1].split("```")[0]
-        try:
-            return json.loads(text.strip())
-        except json.JSONDecodeError as e:
-            if response.stop_reason == "max_tokens":
-                raise ValueError("AIの応答が長すぎて途中で切れました。動画数を減らすか、もう一度お試しください。") from e
-            raise
+        if response.stop_reason == "max_tokens":
+            raise ValueError("AIの応答が長すぎて途中で切れました。動画数を減らすか、もう一度お試しください。")
+        for block in response.content:
+            if block.type == "tool_use" and block.name == tool_name:
+                return block.input
+        raise ValueError("AIから構造化された結果が返りませんでした")
 
     try:
         return await _call(anthropic_api_key)
@@ -72,14 +124,7 @@ def _proposal_instructions(count: int, extra_note: str = "") -> str:
 例: 「インスタを始めて3ヶ月、毎日投稿しているのにフォロワー500人で伸び悩んでいる28歳の副業OL。本業は事務職で、夜と休日にカフェ巡り投稿をしている」
 
 また「inner_voice」にはそのペルソナの心の声（本音・不安・葛藤）を入れてください。
-例: 「毎日頑張って投稿してるのに全然伸びない…才能ないのかな。周りはどんどんフォロワー増えてるのに、私だけ取り残されてる気がする」
-
-JSON形式で返してください:
-{{
-  "proposals": [
-    {{"title": "タイトル案", "concept": "コンセプト", "target": "具体的な一人のペルソナ（年齢・職業・状況・悩みを含む）", "inner_voice": "そのペルソナの心の声（本音・不安・葛藤）", "uniqueness": "差別化ポイント"}}
-  ]
-}}"""
+例: 「毎日頑張って投稿してるのに全然伸びない…才能ないのかな。周りはどんどんフォロワー増えてるのに、私だけ取り残されてる気がする」"""
 
 
 async def _generate_proposals_split(
@@ -96,8 +141,8 @@ async def _generate_proposals_split(
     prompt_a = f"{context}\n\n{_proposal_instructions(3)}"
     prompt_b = f"{context}\n\n{_proposal_instructions(2, '定番の切り口ではなく、意外性のある切り口やニッチな角度から企画を考えてください。')}"
     result_a, result_b = await asyncio.gather(
-        _call_claude_json(prompt_a, 5120, anthropic_api_key, f"{error_label}A"),
-        _call_claude_json(prompt_b, 3584, anthropic_api_key, f"{error_label}B"),
+        _call_claude_json(prompt_a, 5120, anthropic_api_key, f"{error_label}A", _PROPOSALS_SCHEMA),
+        _call_claude_json(prompt_b, 3584, anthropic_api_key, f"{error_label}B", _PROPOSALS_SCHEMA),
     )
     return result_a.get("proposals", []) + result_b.get("proposals", [])
 
@@ -159,14 +204,7 @@ async def analyze_video_structure(
 ## 分析してほしいこと
 1. **共通構造**: これらの動画に共通する構成パターン（冒頭、展開、結末）
 2. **成功要因**: なぜこれらの動画が伸びているか（3つ以上）
-3. **市場の穴**: これらの動画がカバーしていない、まだ満たされていないニーズ
-
-JSON形式で返してください:
-{{
-  "common_structure": {{"intro": "...", "development": "...", "conclusion": "..."}},
-  "success_factors": ["要因1", "要因2", "要因3"],
-  "market_gaps": ["穴1", "穴2", "穴3"]
-}}"""
+3. **市場の穴**: これらの動画がカバーしていない、まだ満たされていないニーズ"""
 
     proposals_context = f"""以下の{len(details)}本のYouTube動画を分析し、新しい企画を提案してください。
 
@@ -175,7 +213,7 @@ JSON形式で返してください:
 
     try:
         structure_result, proposals = await asyncio.gather(
-            _call_claude_json(structure_prompt, 2048, anthropic_api_key, "構造分析"),
+            _call_claude_json(structure_prompt, 2048, anthropic_api_key, "構造分析", _STRUCTURE_SCHEMA),
             _generate_proposals_split(proposals_context, anthropic_api_key, "企画提案"),
         )
     except Exception as e:
@@ -281,39 +319,11 @@ async def regenerate_persona(
 ## 要件
 1. 「target」は具体的な一人の人物として描写する（年齢・職業・状況・悩みを含む）
 2. 「inner_voice」はそのペルソナの本音・不安・葛藤をリアルに描写する（話し言葉で）
-3. 現在のペルソナとは異なる切り口・人物像にする
-
-JSON形式で返してください:
-{{
-  "target": "具体的な一人のペルソナ",
-  "inner_voice": "そのペルソナの心の声"
-}}
-JSONのみ返してください。"""
-
-    async def _call_claude(api_key: Optional[str]) -> dict:
-        c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
-        response = await c.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = response.content[0].text
-        if "```json" in text:
-            text = text.split("```json")[1].split("```")[0]
-        elif "```" in text:
-            text = text.split("```")[1].split("```")[0]
-        return json.loads(text.strip())
+3. 現在のペルソナとは異なる切り口・人物像にする"""
 
     try:
-        return await _call_claude(anthropic_api_key)
+        return await _call_claude_json(prompt, 1024, anthropic_api_key, "ペルソナ再生成", _PERSONA_SCHEMA)
     except Exception as e:
-        if anthropic_api_key and anthropic_api_key != settings.ANTHROPIC_API_KEY:
-            logger.warning(f"ユーザーAnthropicキーで失敗、システムキーで再試行: {e}")
-            try:
-                return await _call_claude(None)
-            except Exception as e2:
-                logger.error(f"ペルソナ再生成エラー: {e2}")
-                return {"error": str(e2)}
         logger.error(f"ペルソナ再生成エラー: {e}")
         return {"error": str(e)}
 
