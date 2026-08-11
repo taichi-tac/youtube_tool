@@ -79,8 +79,8 @@ async def ingest_document(
 
     if use_supabase_sdk():
         sb = get_supabase()
-        for i, (chunk_text, vector) in enumerate(zip(chunks, vectors)):
-            data = {
+        rows = [
+            {
                 "project_id": str(project_id),
                 "source_file": filename,
                 "source_type": source_type,
@@ -89,7 +89,14 @@ async def ingest_document(
                 "embedding": vector,
                 "token_count": len(chunk_text),
             }
-            sb.table("knowledge_chunks").insert(data).execute()
+            for i, (chunk_text, vector) in enumerate(zip(chunks, vectors))
+        ]
+        # 1件ずつINSERTすると大きいファイルでチャンク数分のHTTP往復が発生し、
+        # Render/Cloudflareの接続タイムアウトで「Failed to fetch」になっていた。
+        # まとめてバッチ投入することでリクエスト数を減らす。
+        batch_size = 200
+        for i in range(0, len(rows), batch_size):
+            sb.table("knowledge_chunks").insert(rows[i:i + batch_size]).execute()
         return len(chunks)
 
     # SQLAlchemy path

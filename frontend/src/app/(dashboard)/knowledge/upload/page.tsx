@@ -81,16 +81,33 @@ export default function KnowledgeUploadPage() {
         formData.append("file", file);
         const res = await fetch(baseUrl, {
           method: "POST",
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          headers: {
+            Accept: "text/event-stream",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
           body: formData,
         });
         if (!res.ok) {
           const txt = await res.text().catch(() => "");
           errors.push(`${file.name}: ${txt || res.statusText}`);
-        } else {
-          const data = await res.json();
-          results.push(data);
+          continue;
         }
+
+        let data: UploadResult | null = null;
+        let sseError: string | null = null;
+        for await (const { event, data: raw } of apiClient.parseSSE(res)) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (event === "done") data = parsed;
+            else if (event === "error") sseError = parsed.error || "アップロードに失敗しました";
+          } catch {
+            // progress/start イベントはJSONでないことがあるため無視
+          }
+        }
+
+        if (sseError) errors.push(`${file.name}: ${sseError}`);
+        else if (!data) errors.push(`${file.name}: アップロード結果が返りませんでした`);
+        else results.push(data);
       } catch (err) {
         errors.push(`${file.name}: ${err instanceof Error ? err.message : "失敗"}`);
       }
