@@ -79,7 +79,7 @@ async def ingest_document(
 
     if use_supabase_sdk():
         sb = get_supabase()
-        # knowledge_chunks は (source_file, chunk_index) にUNIQUE制約があるため、
+        # knowledge_chunks は (project_id, source_file, chunk_index) にUNIQUE制約があるため、
         # 同名ファイルの再アップロード（更新／前回失敗後の再試行）はそのままだと
         # 重複キーエラーになる。既存チャンクを削除してから入れ直すことで
         # 「再アップロード＝上書き」として扱う。

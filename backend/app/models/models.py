@@ -243,7 +243,15 @@ class KnowledgeChunk(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("source_file", "chunk_index", name="uq_source_file_chunk_index"),
+        # プロジェクト単位で一意（別プロジェクトの同名ファイルと衝突しないように）。
+        # project_id が NULL の共通ナレッジ同士も重複させないため NULLS NOT DISTINCT。
+        UniqueConstraint(
+            "project_id",
+            "source_file",
+            "chunk_index",
+            name="knowledge_chunks_project_source_chunk_key",
+            postgresql_nulls_not_distinct=True,
+        ),
     )
 
     # リレーション
