@@ -79,7 +79,7 @@ async def generate_script_sections_parallel(
 
         async def _gen(system: str, user: str, max_tokens: int) -> str:
             response = await client.messages.create(
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
                 max_tokens=max_tokens,
                 system=system,
                 messages=[{"role": "user", "content": user}],
@@ -98,7 +98,7 @@ async def generate_script_sections_parallel(
             )
             max_tokens = min(int(shortage * 1.5 * 1.3) + 100, 32000)
             response = await client.messages.create(
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
                 max_tokens=max(max_tokens, 200),
                 system=system,
                 messages=[{"role": "user", "content": user}],
@@ -183,7 +183,7 @@ async def generate_script_stream(
 
     # ストリーミングで台本生成
     async with client.messages.stream(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-5",
         max_tokens=max_tokens,
         system=system_prompt,
         messages=[

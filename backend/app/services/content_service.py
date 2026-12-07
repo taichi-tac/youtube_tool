@@ -49,7 +49,7 @@ JSON配列で返してください: [{{"time": "00:00", "text": "フレーズ"}}
 
     try:
         response = await client.messages.create(
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
             max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -94,7 +94,7 @@ JSON形式: {{"short": "短いバージョン", "standard": "標準バージョ�
 
     try:
         response = await client.messages.create(
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
             max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -142,7 +142,7 @@ JSON配列: [{{"title": "ショートのタイトル", "keyword": "狙うキー�
 
     try:
         response = await client.messages.create(
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
             max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -203,7 +203,7 @@ JSON形式で返してください。"""
 
     try:
         response = await client.messages.create(
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
             max_tokens=4096,
             messages=[{"role": "user", "content": prompt}],
         )

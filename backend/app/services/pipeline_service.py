@@ -93,7 +93,7 @@ async def _call_claude_json(
     async def _call(api_key: Optional[str]) -> dict:
         c = anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY)
         response = await c.messages.create(
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
             max_tokens=max_tokens,
             tools=[{"name": tool_name, "description": "分析結果を構造化して返す", "input_schema": schema}],
             tool_choice={"type": "tool", "name": tool_name},
