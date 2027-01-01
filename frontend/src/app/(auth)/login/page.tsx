@@ -4,6 +4,39 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 
+/** Supabase Auth の英語エラーを利用者向けの日本語に変換する */
+function toJapaneseAuthError(message: string): string {
+  const m = message.toLowerCase();
+  if (m.includes("invalid login credentials")) {
+    return "メールアドレスまたはパスワードが正しくありません。日本語入力（全角）がオフになっているか、入力ミスがないかご確認ください。";
+  }
+  if (m.includes("user already registered") || m.includes("already been registered")) {
+    return "このメールアドレスはすでに登録されています。下の「ログイン」からログインしてください。";
+  }
+  if (m.includes("email not confirmed")) {
+    return "メールアドレスの確認が完了していません。届いた確認メールのリンクを開いてください。";
+  }
+  if (m.includes("password should be at least") || m.includes("weak password")) {
+    return "パスワードが短すぎるか、簡単すぎます。6文字以上で、推測されにくいパスワードを設定してください。";
+  }
+  if (m.includes("invalid email") || m.includes("unable to validate email") || (m.includes("email address") && m.includes("invalid"))) {
+    return "メールアドレスの形式が正しくありません。";
+  }
+  if (m.includes("rate limit") || m.includes("too many requests") || m.includes("for security purposes")) {
+    return "短時間に操作が集中したため、一時的に制限されています。しばらく待ってからもう一度お試しください。";
+  }
+  if (m.includes("signups not allowed") || m.includes("signup is disabled")) {
+    return "現在、新規登録を受け付けていません。";
+  }
+  if (m.includes("user is banned")) {
+    return "このアカウントは現在ご利用いただけません。管理者にお問い合わせください。";
+  }
+  if (m.includes("failed to fetch") || m.includes("network")) {
+    return "通信に失敗しました。インターネット接続を確認して、もう一度お試しください。";
+  }
+  return `エラーが発生しました（${message}）`;
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
@@ -29,7 +62,7 @@ export default function LoginPage() {
           },
         });
         if (signUpError) {
-          setError(signUpError.message);
+          setError(toJapaneseAuthError(signUpError.message));
         } else if (signUpData.session) {
           // メール確認が不要な設定（自動確認）では登録と同時にログイン済みになるため、
           // そのままダッシュボードへ遷移する
@@ -45,7 +78,7 @@ export default function LoginPage() {
           password,
         });
         if (signInError) {
-          setError(signInError.message);
+          setError(toJapaneseAuthError(signInError.message));
         } else {
           router.push("/");
         }
