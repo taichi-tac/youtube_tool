@@ -4,6 +4,7 @@
 Supabase Admin API (service_role_key) を使用。
 """
 
+import logging
 from typing import Any
 
 import httpx
@@ -11,6 +12,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.core.config import settings
 from app.core.security import get_current_user
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["管理者"])
 

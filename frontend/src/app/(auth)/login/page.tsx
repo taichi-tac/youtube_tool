@@ -21,7 +21,7 @@ export default function LoginPage() {
 
     try {
       if (isSignUp) {
-        const { error: signUpError } = await supabase.auth.signUp({
+        const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
           email,
           password,
           options: {
@@ -30,6 +30,10 @@ export default function LoginPage() {
         });
         if (signUpError) {
           setError(signUpError.message);
+        } else if (signUpData.session) {
+          // メール確認が不要な設定（自動確認）では登録と同時にログイン済みになるため、
+          // そのままダッシュボードへ遷移する
+          router.push("/");
         } else {
           setMessage(
             "アカウントを作成しました。確認メールをご確認ください。"
